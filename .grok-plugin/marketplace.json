@@ -1,0 +1,18 @@
+{
+  "name": "yangjinlongpk",
+  "description": "Personal Grok skills",
+  "owner": {
+    "name": "yangjinlongpk"
+  },
+  "plugins": [
+    {
+      "name": "qiniu-backup",
+      "description": "Back up a directory to a private Qiniu Kodo bucket and keep the newest uploads.",
+      "source": {
+        "type": "local",
+        "path": "./plugins/qiniu-backup"
+      },
+      "keywords": ["qiniu", "kodo", "七牛", "备份", "对象存储"]
+    }
+  ]
+}

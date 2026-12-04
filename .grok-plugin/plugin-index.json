@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "plugins": {
+    "qiniu-backup": {
+      "components": {
+        "skills": [
+          {
+            "name": "qiniu-backup",
+            "description": "Back up a directory to Qiniu Kodo and keep the newest uploads."
+          }
+        ]
+      }
+    }
+  }
+}

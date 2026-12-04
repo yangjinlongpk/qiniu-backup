@@ -1,0 +1,6 @@
+[Unit]
+Description=Back up files to Qiniu Kodo
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/qiniu-backup

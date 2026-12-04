@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Upload a directory archive to Qiniu Kodo and keep the newest objects.
+
+Configuration is a KEY=value file. The default path is
+/root/.config/qiniu-backup.env. Pass another path as the first argument.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import io
+import json
+import os
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+DEFAULT_ENV = Path("/root/.config/qiniu-backup.env")
+UC_HOST = "uc.qiniuapi.com"
+UPLOAD_FALLBACK = "https://upload.qiniup.com"
+
+
+def load_env(path: Path) -> dict:
+    if not path.is_file():
+        raise SystemExit(f"missing config {path}")
+    env = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        env[key.strip()] = value
+    return env
+
+
+def need(env: dict, key: str) -> str:
+    value = env.get(key, "")
+    if value == "":
+        raise SystemExit(f"config is missing {key}")
+    return value
+
+
+def optional_int(env: dict, key: str, default: int) -> int:
+    raw = env.get(key, "")
+    if raw == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise SystemExit(f"{key} must be an integer") from exc
+    if value < 1:
+        raise SystemExit(f"{key} must be at least 1")
+    return value
+
+
+def b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode()
+
+
+def management_request(ak: str, sk: str, method: str, host: str, path: str) -> bytes:
+    content_type = "application/x-www-form-urlencoded"
+    x_date = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    signing = (
+        f"{method} {path}\n"
+        f"Host: {host}\n"
+        f"Content-Type: {content_type}\n"
+        f"X-Qiniu-Date: {x_date}\n\n"
+    )
+    digest = b64(hmac.new(sk.encode(), signing.encode(), hashlib.sha1).digest())
+    req = urllib.request.Request(
+        "https://" + host + path,
+        data=b"" if method != "GET" else None,
+        method=method,
+        headers={
+            "Authorization": "Qiniu " + ak + ":" + digest,
+            "Content-Type": content_type,
+            "X-Qiniu-Date": x_date,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:300]
+        raise SystemExit(f"Qiniu {method} {host}{path.split('?', 1)[0]} failed: HTTP {exc.code} {detail}") from exc
+
+
+def discover(ak: str, bucket: str) -> tuple[str, str]:
+    region = "z0"
+    upload = UPLOAD_FALLBACK
+    url = (
+        "https://"
+        + UC_HOST
+        + "/v2/query?ak="
+        + urllib.parse.quote(ak, safe="")
+        + "&bucket="
+        + urllib.parse.quote(bucket, safe="")
+    )
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            info = json.loads(resp.read().decode())
+        region = info.get("region") or region
+        host = (info.get("up") or {}).get("acc", {}).get("main", [None])[0]
+        if host:
+            upload = "https://" + host
+    except (OSError, ValueError, urllib.error.URLError):
+        pass
+    return region, upload
+
+
+def assert_private(ak: str, sk: str, bucket: str) -> None:
+    path = "/v2/bucketInfo?bucket=" + urllib.parse.quote(bucket, safe="")
+    info = json.loads(management_request(ak, sk, "GET", UC_HOST, path).decode())
+    if int(info.get("private", 0)) != 1:
+        raise SystemExit(f"bucket {bucket} is public; refuse to upload the archive")
+
+
+def upload_token(ak: str, sk: str, bucket: str, key: str) -> str:
+    policy = {"scope": f"{bucket}:{key}", "deadline": int(time.time()) + 3600}
+    encoded = b64(json.dumps(policy, separators=(",", ":")).encode())
+    digest = b64(hmac.new(sk.encode(), encoded.encode(), hashlib.sha1).digest())
+    return f"{ak}:{digest}:{encoded}"
+
+
+def qetag(data: bytes) -> str:
+    block = 4 * 1024 * 1024
+    if len(data) <= block:
+        return b64(b"\x16" + hashlib.sha1(data).digest())
+    hashes = []
+    for offset in range(0, len(data), block):
+        hashes.append(hashlib.sha1(data[offset : offset + block]).digest())
+    return b64(b"\x96" + hashlib.sha1(b"".join(hashes)).digest())
+
+
+def build_archive(root: Path, suffix: str | None) -> tuple[bytes, list[str], int]:
+    if not root.is_dir():
+        raise SystemExit(f"missing backup root {root}")
+    selected = []
+    if suffix is None:
+        selected = [root]
+    else:
+        selected = sorted(p for p in root.iterdir() if p.is_dir() and p.name.endswith(suffix))
+        if not selected:
+            raise SystemExit(f"no *{suffix} directories under {root}")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for path in selected:
+            tar.add(path, arcname=path.name, recursive=True)
+    payload = buf.getvalue()
+    files = 0
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tar:
+        files = sum(1 for member in tar.getmembers() if member.isfile())
+    if files == 0:
+        raise SystemExit("archive has no files")
+    return payload, [path.name for path in selected], files
+
+
+def form_upload(url: str, token: str, key: str, payload: bytes) -> str:
+    boundary = "----qiniubackup" + hashlib.sha1(os.urandom(16)).hexdigest()
+    head = (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\n{token}\r\n"
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n{key}\r\n"
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"backup.tar.gz\"\r\n"
+        f"Content-Type: application/gzip\r\n\r\n"
+    ).encode()
+    body = head + payload + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            result = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:300]
+        raise SystemExit(f"upload {key} failed: HTTP {exc.code} {detail}") from exc
+    remote_hash = result.get("hash", "")
+    if result.get("key") != key or not remote_hash:
+        raise SystemExit(f"upload {key} returned an unexpected response")
+    return remote_hash
+
+
+def stat_object(ak: str, sk: str, rs_host: str, bucket: str, key: str) -> dict:
+    entry = b64(f"{bucket}:{key}".encode())
+    raw = management_request(ak, sk, "GET", rs_host, "/stat/" + entry)
+    return json.loads(raw.decode())
+
+
+def delete_object(ak: str, sk: str, rs_host: str, bucket: str, key: str) -> None:
+    entry = b64(f"{bucket}:{key}".encode())
+    management_request(ak, sk, "POST", rs_host, "/delete/" + entry)
+
+
+def list_objects(ak: str, sk: str, rsf_host: str, bucket: str, prefix: str) -> list[dict]:
+    items = []
+    marker = ""
+    while True:
+        params = {"bucket": bucket, "prefix": prefix + "/", "limit": "1000"}
+        if marker:
+            params["marker"] = marker
+        query = urllib.parse.urlencode(params)
+        data = json.loads(management_request(ak, sk, "GET", rsf_host, "/list?" + query).decode())
+        items.extend(item for item in data.get("items") or [] if item.get("key"))
+        marker = data.get("marker") or ""
+        if not marker:
+            return items
+
+
+def choose_deletions(items: list[dict], keep: int, protected: str) -> tuple[list[str], list[str]]:
+    ranked = sorted(
+        (item for item in items if item.get("key")),
+        key=lambda item: (int(item.get("putTime") or 0), item["key"]),
+        reverse=True,
+    )
+    ordered = []
+    for item in ranked:
+        if item["key"] not in ordered:
+            ordered.append(item["key"])
+    if protected not in ordered:
+        ordered.insert(0, protected)
+    retained = ordered[:keep]
+    if protected not in retained:
+        raise SystemExit(f"refusing to prune because {protected} is outside the newest {keep}")
+    return retained, [key for key in ordered if key not in retained]
+
+
+def prune_old(ak, sk, rs_host, rsf_host, bucket, prefix, keep, protected):
+    retained, doomed = choose_deletions(list_objects(ak, sk, rsf_host, bucket, prefix), keep, protected)
+    for key in doomed:
+        delete_object(ak, sk, rs_host, bucket, key)
+    return retained, doomed
+
+
+def main() -> None:
+    env_path = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_ENV
+    env = load_env(env_path)
+    ak = need(env, "QINIU_AK")
+    sk = need(env, "QINIU_SK")
+    bucket = need(env, "QINIU_BUCKET")
+    root = Path(need(env, "BACKUP_ROOT"))
+    prefix = (env.get("QINIU_PREFIX") or "backup").strip("/")
+    if prefix == "" or prefix.startswith("/") or ".." in prefix.split("/"):
+        raise SystemExit("QINIU_PREFIX is invalid")
+    suffix = env["BACKUP_SUFFIX"] if "BACKUP_SUFFIX" in env else "_ecc"
+    if suffix == "":
+        suffix = None
+    keep = optional_int(env, "KEEP_BACKUPS", 3)
+    zone = ZoneInfo(env.get("BACKUP_TZ") or "Asia/Shanghai")
+    region, upload = discover(ak, bucket)
+    rs_host = env.get("QINIU_RS_HOST") or f"rs-{region}.qiniuapi.com"
+    rsf_host = env.get("QINIU_RSF_HOST") or f"rsf-{region}.qiniuapi.com"
+    upload = env.get("QINIU_UPLOAD_URL") or upload
+
+    assert_private(ak, sk, bucket)
+    payload, names, files = build_archive(root, suffix)
+    digest = qetag(payload)
+    stamp = datetime.now(zone).strftime("%Y-%m-%dT%H-%M-%S")
+    key = f"{prefix}/{stamp}.tar.gz"
+    remote_hash = form_upload(upload, upload_token(ak, sk, bucket, key), key, payload)
+    if remote_hash != digest:
+        raise SystemExit(f"upload hash mismatch for {key}")
+    info = stat_object(ak, sk, rs_host, bucket, key)
+    if info.get("hash") != digest or info.get("fsize") != len(payload):
+        raise SystemExit(f"stat mismatch for {key}")
+    retained, deleted = prune_old(ak, sk, rs_host, rsf_host, bucket, prefix, keep, key)
+    print(
+        "qiniu-backup ok"
+        f" region={region}"
+        f" dirs={len(names)}"
+        f" files={files}"
+        f" bytes={len(payload)}"
+        f" key={key}"
+        f" hash={digest}"
+        f" kept={','.join(retained) or '-'}"
+        f" deleted={','.join(deleted) or '-'}"
+    )
+    print("dirs " + " ".join(names))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except urllib.error.URLError as exc:
+        print(f"qiniu-backup failed: {exc}", file=sys.stderr)
+        raise SystemExit(1)

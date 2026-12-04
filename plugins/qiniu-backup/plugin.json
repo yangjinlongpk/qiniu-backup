@@ -1,0 +1,11 @@
+{
+  "name": "qiniu-backup",
+  "version": "1.0.0",
+  "description": "Back up a directory to a private Qiniu Kodo bucket and keep the newest uploads.",
+  "author": {
+    "name": "yangjinlongpk",
+    "url": "https://github.com/yangjinlongpk"
+  },
+  "repository": "https://github.com/yangjinlongpk/qiniu-backup",
+  "keywords": ["qiniu", "kodo", "backup", "七牛", "对象存储", "acme.sh"]
+}
